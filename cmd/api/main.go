@@ -6,8 +6,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"task-manager-api/internal/auth"
+	"task-manager-api/internal/bank"
+	"task-manager-api/internal/idempotency"
+	"task-manager-api/internal/payment"
+	"task-manager-api/internal/subscription"
 	"task-manager-api/internal/task"
 	"task-manager-api/internal/user"
 	"time"
@@ -52,16 +57,31 @@ func main() {
 		logger,
 		task.NewPostgresRepository(db),
 		user.NewPostgresRepository(db),
+		payment.NewPostgresRepository(db),
+		bank.NewClient(cfg.bankURL, cfg.bankAPIKey),
+		cfg.bankWebhookSecret,
+		idempotency.NewStore(db),
+		cfg.paymentReturnURL,
+		subscription.NewPostgresRepository(db),
+		cfg.subscriptionPeriod,
 		tokenManager,
 	)
 
 	server := &http.Server{
 		Addr:         cfg.httpAddr,
-		Handler:      application.routes(),
+		Handler:      corsMiddleware(cfg.corsOrigins)(application.routes()),
 		ReadTimeout:  cfg.readTimeout,
 		WriteTimeout: cfg.writeTimeout,
 		IdleTimeout:  cfg.idleTimeout,
 	}
+
+	server.RegisterOnShutdown(application.events.Close) // let open SSE streams end, or Shutdown waits for them
+
+	// The worker gets its own context: cancel it on shutdown, then wait until it really returned,
+	// otherwise main could close the DB pool under a running renewal.
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	workers.Go(func() { application.subscriptions.Run(workerCtx, 10*time.Second, logger) })
 
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -91,6 +111,9 @@ func main() {
 		logger.Error("could not shutdown server gracefully", "error", err)
 		os.Exit(1)
 	}
+
+	stopWorker()
+	workers.Wait()
 
 	logger.Info("server stopped gracefully")
 }
